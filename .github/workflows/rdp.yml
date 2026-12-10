@@ -9,30 +9,6 @@ jobs:
     timeout-minutes: 3600
 
     steps:
-        - name: Checkout backup repo
-      uses: actions/checkout@v4
-      with:
-      repository: ${{ github.repository_owner }}/rdp-backup
-      token: ${{ secrets.BACKUP_TOKEN }}
-      path: backup
-     - name: Restore FreeLLMAPI & Claude Config
-        shell: pwsh
-        run: |
-          Move-Item -Path "backup" -Destination "C:\backup" -Force
-          if (Test-Path "C:\backup\FreeLLMAPI") {
-            Copy-Item -Path "C:\backup\FreeLLMAPI" -Destination "$env:APPDATA\FreeLLMAPI" -Recurse -Force
-          }
-          if (Test-Path "C:\backup\.claude") {
-            Copy-Item -Path "C:\backup\.claude" -Destination "$env:USERPROFILE\.claude" -Recurse -Force
-          }
-          if (Test-Path "C:\backup\.claude.json") {
-            Copy-Item -Path "C:\backup\.claude.json" -Destination "$env:USERPROFILE\.claude.json" -Force
-          }
-
-      - name: Configure Core RDP Settings
-        shell: pwsh
-        run: |
-
       - name: Configure Core RDP Settings
         shell: pwsh
         run: |
