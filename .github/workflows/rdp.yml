@@ -18,13 +18,11 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
-
           netsh advfirewall firewall delete rule name="RDP-Tailscale" > $null 2>&1
           netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
-
           Restart-Service -Name TermService -Force
 
-      - name: Create or Update Static RDP User (robust)
+      - name: Create or Update Static RDP User
         shell: pwsh
         env:
           RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
@@ -32,16 +30,10 @@ jobs:
         run: |
           $username = $env:RDP_USERNAME
           $password = $env:RDP_PASSWORD
-
-          if (-not $username -or $username.Trim().Length -eq 0) {
-            Write-Error "RDP_USERNAME is empty."
+          if (-not $username -or -not $password) {
+            Write-Error "RDP_USERNAME or RDP_PASSWORD is empty."
             exit 1
           }
-          if (-not $password -or $password.Trim().Length -eq 0) {
-            Write-Error "RDP_PASSWORD is empty."
-            exit 1
-          }
-
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
           $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
           if (-not $existing) {
@@ -49,14 +41,12 @@ jobs:
           } else {
             Set-LocalUser -Name $username -Password $securePass
           }
-
           if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
           }
           if (-not (Get-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group "Administrators" -Member $username
           }
-
           echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
           echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
 
@@ -65,8 +55,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $rdpUser = $env:RDP_USERNAME
-          $rdpProfile = "C:\Users\$rdpUser"
+          $rdpProfile = "C:\Users\$env:RDP_USERNAME"
           $rdpLocal = "$rdpProfile\AppData\Local"
           $rdpDesktop = "$rdpProfile\Desktop"
           New-Item -ItemType Directory -Force -Path $rdpLocal, $rdpDesktop | Out-Null
@@ -76,45 +65,37 @@ jobs:
           winget install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements --silent
           winget install --id Anthropic.ClaudeCode -e --source winget --accept-package-agreements --accept-source-agreements --silent
 
-          # 2. Install Claude Desktop & copy to RDP user profile
-          winget install --id Anthropic.Claude -e --source winget --accept-package-agreements --accept-source-agreements --silent
-          $claudeExe = Get-ChildItem -Path "C:\Users", "C:\Program Files", "C:\Program Files (x86)" -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch "\\\.local\\bin\\" } |
-            Select-Object -First 1
-
-          if ($claudeExe) {
-            $destClaude = "$rdpLocal\AnthropicClaude"
-            robocopy "$($claudeExe.DirectoryName)" "$destClaude" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-            $sc = $ws.CreateShortcut("$rdpDesktop\Claude.lnk")
-            $sc.TargetPath = "$destClaude\claude.exe"
-            $sc.WorkingDirectory = $destClaude
-            $sc.Save()
-            Write-Host "Claude Desktop installed and shortcut created."
-          } else {
-            Write-Warning "Claude Desktop executable not found after winget install."
-          }
-
-          # 3. Download & silently install latest FreeLLMAPI-Setup-*.exe from tashfeenahmed/freellmapi
+          # 2. Download & extract portable FreeLLMAPI-*-win.zip directly to RDP user profile
           $freeTemp = "$env:RUNNER_TEMP\freellmapi-dl"
           New-Item -ItemType Directory -Force -Path $freeTemp | Out-Null
-          gh release download --repo tashfeenahmed/freellmapi --pattern "FreeLLMAPI-Setup-*.exe" --dir $freeTemp
-
-          $setupExe = Get-ChildItem -Path $freeTemp -Filter "FreeLLMAPI-Setup-*.exe" | Select-Object -First 1
-          if ($setupExe) {
-            $freeInstallDir = "$rdpLocal\Programs\FreeLLMAPI"
-            Start-Process -FilePath $setupExe.FullName -ArgumentList "/S", "/D=$freeInstallDir" -Wait
-            $freeExe = Get-ChildItem -Path $freeInstallDir, "$env:LOCALAPPDATA\Programs\FreeLLMAPI", "C:\Program Files" -Filter "FreeLLMAPI.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          gh release download --repo tashfeenahmed/freellmapi --pattern "FreeLLMAPI-*-win.zip" --dir $freeTemp
+          $freeZip = Get-ChildItem -Path $freeTemp -Filter "FreeLLMAPI-*-win.zip" | Select-Object -First 1
+          if ($freeZip) {
+            $freeInstallDir = "$rdpLocal\FreeLLMAPI-App"
+            New-Item -ItemType Directory -Force -Path $freeInstallDir | Out-Null
+            Expand-Archive -Path $freeZip.FullName -DestinationPath $freeInstallDir -Force
+            $freeExe = Get-ChildItem -Path $freeInstallDir -Filter "*.exe" -Recurse | Where-Object { $_.Name -notmatch "Uninstall|Update|Squirrel" } | Select-Object -First 1
             if ($freeExe) {
-              $sc2 = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
-              $sc2.TargetPath = $freeExe.FullName
-              $sc2.WorkingDirectory = $freeExe.DirectoryName
-              $sc2.Save()
-              Write-Host "FreeLLMAPI installed ($($setupExe.Name)) and shortcut created at $rdpDesktop\FreeLLMAPI.lnk"
-            } else {
-              Write-Warning "FreeLLMAPI installer finished, but FreeLLMAPI.exe was not located."
+              $sc = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
+              $sc.TargetPath = $freeExe.FullName
+              $sc.WorkingDirectory = $freeExe.DirectoryName
+              $sc.Save()
+              Write-Host "FreeLLMAPI ready at $($freeExe.FullName)"
             }
-          } else {
-            Write-Warning "Failed to download FreeLLMAPI-Setup-*.exe from tashfeenahmed/freellmapi."
+          }
+
+          # 3. Install Claude Desktop and create a first-login installer/launcher on Desktop
+          winget install --id Anthropic.Claude -e --source winget --accept-package-agreements --accept-source-agreements --silent
+          $appx = Get-AppxPackage -AllUsers | Where-Object { $_.Name -like "*Claude*" } | Select-Object -First 1
+          if ($appx) {
+            $manifest = Join-Path $appx.InstallLocation "AppxManifest.xml"
+            $installCmd = "Add-AppxPackage -DisableDevelopmentMode -Register '$manifest'"
+            Set-Content -Path "$rdpLocal\register-claude.ps1" -Value $installCmd
+            $sc2 = $ws.CreateShortcut("$rdpDesktop\Launch Claude Desktop.lnk")
+            $sc2.TargetPath = "pwsh.exe"
+            $sc2.Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -Command `"& '$rdpLocal\register-claude.ps1'; Start-Process 'shell:AppsFolder\$($appx.PackageFamilyName)!Claude'`""
+            $sc2.Save()
+            Write-Host "Claude Desktop launcher created on Desktop."
           }
 
       - name: Restore Previous Session Backup & Apps
@@ -124,46 +105,28 @@ jobs:
         run: |
           $restoreDir = "$env:RUNNER_TEMP\rdp-session-restore"
           New-Item -ItemType Directory -Force -Path $restoreDir | Out-Null
-
           $artifactJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=30" 2>$null
-          if (-not $artifactJson) {
-            Write-Host "No artifacts found. Starting fresh session."
-            exit 0
-          }
-
-          $artifacts = ($artifactJson | ConvertFrom-Json).artifacts |
-            Where-Object { $_.name -like "rdp-backup-*" -and -not $_.expired } |
-            Sort-Object -Property created_at -Descending
-
-          if (-not $artifacts -or $artifacts.Count -eq 0) {
-            Write-Host "No previous rdp-backup artifact found. Starting fresh session."
-            exit 0
-          }
+          if (-not $artifactJson) { exit 0 }
+          $artifacts = ($artifactJson | ConvertFrom-Json).artifacts | Where-Object { $_.name -like "rdp-backup-*" -and -not $_.expired } | Sort-Object -Property created_at -Descending
+          if (-not $artifacts -or $artifacts.Count -eq 0) { exit 0 }
 
           $latest = $artifacts[0]
-          Write-Host "Found latest backup: $($latest.name)"
-
+          Write-Host "Restoring latest backup: $($latest.name)"
           $zipPath = "$restoreDir\backup.zip"
           gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($latest.id)/zip" > $zipPath
 
           if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 0)) {
             Expand-Archive -Path $zipPath -DestinationPath "$restoreDir\extracted" -Force
-
             if (Test-Path "$restoreDir\extracted\UserProfile") {
               $targetProfile = "C:\Users\$env:RDP_USERNAME"
               New-Item -ItemType Directory -Force -Path $targetProfile | Out-Null
               robocopy "$restoreDir\extracted\UserProfile" "$targetProfile" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-              Write-Host "Restored user profile data to $targetProfile."
             }
-
             if (Test-Path "$restoreDir\extracted\CustomRootFolders") {
               robocopy "$restoreDir\extracted\CustomRootFolders" "C:\" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-              Write-Host "Restored custom C:\ root folders."
             }
-
             $wingetFile = "$restoreDir\extracted\winget-apps.json"
             if (Test-Path $wingetFile) {
-              Write-Host "Restoring winget-installed apps..."
               winget import -i $wingetFile --ignore-unavailable --ignore-versions --accept-package-agreements --accept-source-agreements
             }
           }
@@ -173,28 +136,18 @@ jobs:
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          if (-not $env:TAILSCALE_AUTH_KEY -or $env:TAILSCALE_AUTH_KEY.Trim().Length -eq 0) {
-            Write-Error "TAILSCALE_AUTH_KEY secret not provided."
-            exit 1
-          }
-
+          if (-not $env:TAILSCALE_AUTH_KEY) { exit 1 }
           $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
           & $tsExe up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
-
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 12) {
-              $tsIP = (& $tsExe ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
-              if ($tsIP) { break }
-              Start-Sleep -Seconds 5
-              $retries++
+            $tsIP = (& $tsExe ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
+            if ($tsIP) { break }
+            Start-Sleep -Seconds 5
+            $retries++
           }
-
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-
+          if (-not $tsIP) { exit 1 }
           $firstIP = $tsIP.Split(',')[0].Trim()
           echo "TAILSCALE_IP=$firstIP" >> $env:GITHUB_ENV
           Write-Host "Tailscale IP assigned: $firstIP"
@@ -203,19 +156,33 @@ jobs:
         shell: pwsh
         run: |
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Detailed
-          if (-not $testResult.TcpTestSucceeded) {
-            Write-Error "TCP connection to RDP port 3389 failed."
-            exit 1
-          }
+          if (-not $testResult.TcpTestSucceeded) { exit 1 }
           Write-Host "TCP connectivity to RDP port 3389 succeeded."
 
       - name: Maintain Connection
         shell: pwsh
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: $env:RDP_USERNAME"
           Write-Host "Password: $env:RDP_PASSWORD"
-          Write-Host "==================`n"
-
+          Write-Host "=================="
           while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep -Seconds 300
+          }
+
+      - name: Backup Session Logs, Apps & Config
+        if: always()
+        shell: pwsh
+        run: |
+          $backupDir = "$env:RUNNER_TEMP\rdp-session-backup"
+          New-Item -ItemType Directory -Force -Path "$backupDir\UserProfile", "$backupDir\CustomRootFolders" | Out-Null
+          winget export -o "$backupDir\winget-apps.json" --accept-source-agreements 2>$null
+          $userProfile = "C:\Users\$env:RDP_USERNAME"
+          if (Test-Path $userProfile) {
+            $xd = @("Temp", "Cache", "Code Cache", "GPUCache", "Crashpad", "Service Worker", "node_modules", ".cache", "Microsoft", "Packages", "FreeLLMAPI-App")
+            $xf = @("NTUSER.DAT*", "ntuser.dat*", "UsrClass.dat*", "*.tmp", "*.lock")
+            robocopy "$userProfile" "$backupDir\UserProfile" /E /XJ /R:0 /W:0 /XD $xd /XF $xf | Out-Null
+          }
+          $sys = @('Program Files', 'Program Files (x86)', 'ProgramData', 'Users', 'Windows', 'PerfLogs', 'Recovery', '$Recycle.Bin', 'System Volume Information', 'Actions', 'runners', 'hostedtoolcache', 'msys64', 'Strawberry', 'vcpkg')
