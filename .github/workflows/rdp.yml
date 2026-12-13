@@ -3,6 +3,9 @@ name: AZURE RDP WITH IDP
 on:
   workflow_dispatch:
 
+permissions:
+  actions: read
+
 jobs:
   secure-rdp:
     runs-on: windows-latest
@@ -59,9 +62,6 @@ jobs:
           # Optional: enforce minimum password complexity/length
           if ($password.Length -lt 8) {
             Write-Warning "Password length is less than 8 characters. Windows may reject weak passwords."
-            # optionally fail: uncomment next two lines to enforce
-            # Write-Error "Password must be at least 8 characters long."
-            # exit 1
           }
 
           # Convert to SecureString
@@ -101,14 +101,69 @@ jobs:
           }
 
           # Export username and (optionally) password to the job environment
-          # Password printed later — if from a GitHub Secret it will usually be masked in logs
           echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
           echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+      - name: Restore Previous Session Backup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $restoreDir = "$env:TEMP\rdp-session-restore"
+          New-Item -ItemType Directory -Force -Path $restoreDir | Out-Null
+
+          # Find the latest non-expired rdp-backup artifact
+          $artifactJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=30" 2>$null
+          if (-not $artifactJson) {
+            Write-Host "No artifacts found or API unavailable. Starting fresh session."
+            exit 0
+          }
+
+          $artifacts = ($artifactJson | ConvertFrom-Json).artifacts |
+            Where-Object { $_.name -like "rdp-backup-*" -and -not $_.expired } |
+            Sort-Object -Property created_at -Descending
+
+          if (-not $artifacts -or $artifacts.Count -eq 0) {
+            Write-Host "No previous rdp-backup artifact found. Starting fresh session."
+            exit 0
+          }
+
+          $latest = $artifacts[0]
+          Write-Host "Found latest backup: $($latest.name) (Created: $($latest.created_at))"
+
+          $zipPath = "$restoreDir\backup.zip"
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($latest.id)/zip" > $zipPath
+
+          if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 0)) {
+            Expand-Archive -Path $zipPath -DestinationPath "$restoreDir\extracted" -Force
+
+            $targetProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
+            foreach ($profile in $targetProfiles) {
+              $roamingFreeLLM = "$profile\AppData\Roaming\FreeLLMAPI"
+              $claudeDir = "$profile\.claude"
+
+              if (Test-Path "$restoreDir\extracted\FreeLLMAPI") {
+                New-Item -ItemType Directory -Force -Path $roamingFreeLLM | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI\*" -Destination $roamingFreeLLM -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              if (Test-Path "$restoreDir\extracted\claude") {
+                New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\claude\*" -Destination $claudeDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              if (Test-Path "$restoreDir\extracted\.claude.json") {
+                New-Item -ItemType Directory -Force -Path $profile | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\.claude.json" -Destination "$profile\.claude.json" -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Write-Host "Successfully restored session data from $($latest.name)."
+          } else {
+            Write-Warning "Failed to download backup archive. Continuing with fresh session."
+          }
 
       - name: Install Tailscale
         shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $tsUrl = "https://tailscale.com"
           $installerPath = "$env:TEMP\tailscale.msi"
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
@@ -167,11 +222,7 @@ jobs:
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: $env:RDP_USERNAME"
-          # This will print the password into the log. If you used GitHub Secrets it will typically be masked.
           Write-Host "Password: $env:RDP_PASSWORD"
           Write-Host "==================`n"
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-            Start-Sleep -Seconds 300
-          }
