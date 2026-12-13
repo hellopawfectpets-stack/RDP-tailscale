@@ -15,20 +15,12 @@ jobs:
       - name: Configure Core RDP Settings
         shell: pwsh
         run: |
-          # Enable Remote Desktop
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
 
-          # Optionally disable Network Level Auth (NLA) if necessary; leave enabled for better security
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name "SecurityLayer" -Value 0 -Force
-
-          # Ensure firewall rule exists (replace or recreate)
           netsh advfirewall firewall delete rule name="RDP-Tailscale" > $null 2>&1
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
 
           Restart-Service -Name TermService -Force
 
@@ -42,48 +34,27 @@ jobs:
           $password = $env:RDP_PASSWORD
 
           if (-not $username -or $username.Trim().Length -eq 0) {
-            Write-Error "RDP_USERNAME is empty or not provided. Set the secret 'RDP_USERNAME'."
+            Write-Error "RDP_USERNAME is empty."
             exit 1
           }
           if (-not $password -or $password.Trim().Length -eq 0) {
-            Write-Error "RDP_PASSWORD is empty or not provided. Set the secret 'RDP_PASSWORD'."
-            exit 1
-          }
-          if ($username -eq '***' -or $password -eq '***') {
-            Write-Error "Detected literal '***' for username or password."
+            Write-Error "RDP_PASSWORD is empty."
             exit 1
           }
 
-          try {
-            $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          } catch {
-            Write-Error "Failed to convert password to SecureString: $_"
-            exit 1
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
+          if (-not $existing) {
+            New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -UserMayNotChangePassword:$false
+          } else {
+            Set-LocalUser -Name $username -Password $securePass
           }
 
-          try {
-            $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
-            if (-not $existing) {
-              New-LocalUser -Name $username -Password $securePass -AccountNeverExpires -UserMayNotChangePassword:$false
-              Write-Host "Created local user: $username"
-            } else {
-              Set-LocalUser -Name $username -Password $securePass
-              Write-Host "Updated password for existing user: $username"
-            }
-          } catch {
-            Write-Error "Failed to create or update user: $_"
-            exit 1
+          if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
           }
-
-          try {
-            if (-not (Get-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue)) {
-              Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
-            }
-            if (-not (Get-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue)) {
-              Add-LocalGroupMember -Group "Administrators" -Member $username
-            }
-          } catch {
-            Write-Warning "Failed to adjust group membership: $_"
+          if (-not (Get-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group "Administrators" -Member $username
           }
 
           echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
@@ -99,7 +70,7 @@ jobs:
 
           $artifactJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=30" 2>$null
           if (-not $artifactJson) {
-            Write-Host "No artifacts found or API unavailable. Starting fresh session."
+            Write-Host "No artifacts found. Starting fresh session."
             exit 0
           }
 
@@ -113,7 +84,7 @@ jobs:
           }
 
           $latest = $artifacts[0]
-          Write-Host "Found latest backup: $($latest.name) (Created: $($latest.created_at))"
+          Write-Host "Found latest backup: $($latest.name)"
 
           $zipPath = "$restoreDir\backup.zip"
           gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($latest.id)/zip" > $zipPath
@@ -123,35 +94,26 @@ jobs:
 
             $targetProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
             foreach ($profile in $targetProfiles) {
-              $roamingFreeLLM = "$profile\AppData\Roaming\FreeLLMAPI"
-              $claudeDir = "$profile\.claude"
-
               if (Test-Path "$restoreDir\extracted\FreeLLMAPI") {
-                New-Item -ItemType Directory -Force -Path $roamingFreeLLM | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI\*" -Destination $roamingFreeLLM -Recurse -Force -ErrorAction SilentlyContinue
+                New-Item -ItemType Directory -Force -Path "$profile\AppData\Roaming\FreeLLMAPI" | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI\*" -Destination "$profile\AppData\Roaming\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
               }
               if (Test-Path "$restoreDir\extracted\claude") {
-                New-Item -ItemType Directory -Force -Path $claudeDir | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\claude\*" -Destination $claudeDir -Recurse -Force -ErrorAction SilentlyContinue
+                New-Item -ItemType Directory -Force -Path "$profile\.claude" | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\claude\*" -Destination "$profile\.claude" -Recurse -Force -ErrorAction SilentlyContinue
               }
               if (Test-Path "$restoreDir\extracted\.claude.json") {
                 New-Item -ItemType Directory -Force -Path $profile | Out-Null
                 Copy-Item -Path "$restoreDir\extracted\.claude.json" -Destination "$profile\.claude.json" -Force -ErrorAction SilentlyContinue
               }
             }
-            Write-Host "Successfully restored session data from $($latest.name)."
-          } else {
-            Write-Warning "Failed to download backup archive. Continuing with fresh session."
+            Write-Host "Restored session data from $($latest.name)."
           }
 
       - name: Install Tailscale
         shell: pwsh
         run: |
-          $tsUrl = "https://tailscale.com"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          winget install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements --silent
 
       - name: Establish Tailscale Connection
         shell: pwsh
@@ -159,16 +121,17 @@ jobs:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
           if (-not $env:TAILSCALE_AUTH_KEY -or $env:TAILSCALE_AUTH_KEY.Trim().Length -eq 0) {
-            Write-Error "TAILSCALE_AUTH_KEY secret not provided. Set the secret 'TAILSCALE_AUTH_KEY'."
+            Write-Error "TAILSCALE_AUTH_KEY secret not provided."
             exit 1
           }
 
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
 
           $tsIP = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 12) {
-              $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
+              $tsIP = (& $tsExe ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
               if ($tsIP) { break }
               Start-Sleep -Seconds 5
               $retries++
@@ -186,19 +149,14 @@ jobs:
       - name: Verify RDP Accessibility
         shell: pwsh
         run: |
-          Write-Host "Testing RDP connectivity to: $env:TAILSCALE_IP"
-          if (-not $env:TAILSCALE_IP) {
-            Write-Error "No Tailscale IP available to test."
-            exit 1
-          }
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Detailed
           if (-not $testResult.TcpTestSucceeded) {
-            Write-Error "TCP connection to RDP port 3389 failed. Details:`n$($testResult | Out-String)"
+            Write-Error "TCP connection to RDP port 3389 failed."
             exit 1
           }
           Write-Host "TCP connectivity to RDP port 3389 succeeded."
 
-      - name: Maintain Connection (prints password; secret-sourced value will likely be masked)
+      - name: Maintain Connection
         shell: pwsh
         run: |
           Write-Host "`n=== RDP ACCESS ==="
@@ -208,7 +166,7 @@ jobs:
           Write-Host "==================`n"
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+            Write-Host "[$(Get-Date)] RDP Active"
             Start-Sleep -Seconds 300
           }
 
@@ -221,7 +179,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$backupDir\claude" | Out-Null
 
           $userProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
-
           foreach ($profile in $userProfiles) {
             if (Test-Path "$profile\AppData\Roaming\FreeLLMAPI") {
               Copy-Item -Path "$profile\AppData\Roaming\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
@@ -229,3 +186,17 @@ jobs:
             if (Test-Path "$profile\.claude") {
               Copy-Item -Path "$profile\.claude\*" -Destination "$backupDir\claude" -Recurse -Force -ErrorAction SilentlyContinue
             }
+            if (Test-Path "$profile\.claude.json") {
+              Copy-Item -Path "$profile\.claude.json" -Destination "$backupDir\.claude.json" -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          "Backup completed at $(Get-Date) for run $env:GITHUB_RUN_NUMBER" | Out-File "$backupDir\backup-info.txt"
+
+      - name: Upload Backup Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-backup-${{ github.run_number }}
+          path: ${{ runner.temp }}\rdp-session-backup
+          retention-days: 14
