@@ -60,7 +60,65 @@ jobs:
           echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
           echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
 
-      - name: Restore Previous Session Backup
+      - name: Pre-Install Tailscale, Claude Desktop & FreeLLMAPI
+        shell: pwsh
+        run: |
+          $rdpUser = $env:RDP_USERNAME
+          $rdpProfile = "C:\Users\$rdpUser"
+          $rdpLocal = "$rdpProfile\AppData\Local"
+          $rdpDesktop = "$rdpProfile\Desktop"
+          New-Item -ItemType Directory -Force -Path $rdpLocal, $rdpDesktop | Out-Null
+          $ws = New-Object -ComObject WScript.Shell
+
+          # 1. Install Tailscale & Claude Desktop via winget
+          winget install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements --silent
+          winget install --id Anthropic.Claude -e --source winget --accept-package-agreements --accept-source-agreements --silent
+
+          $claudeSource = @(
+            "$env:LOCALAPPDATA\AnthropicClaude",
+            "$env:LOCALAPPDATA\Programs\Claude",
+            "$env:ProgramFiles\Claude"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if ($claudeSource) {
+            $destClaude = "$rdpLocal\AnthropicClaude"
+            robocopy "$claudeSource" "$destClaude" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            $claudeExe = Get-ChildItem -Path $destClaude -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($claudeExe) {
+              $sc = $ws.CreateShortcut("$rdpDesktop\Claude.lnk")
+              $sc.TargetPath = $claudeExe.FullName
+              $sc.WorkingDirectory = $claudeExe.DirectoryName
+              $sc.Save()
+              Write-Host "Claude Desktop shortcut created."
+            }
+          }
+
+          # 2. Download & install latest FreeLLMAPI portable Windows build from tashfeenahmed/freellmapi
+          try {
+            $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHub-Actions-RDP" }
+            $winAsset = $release.assets | Where-Object { $_.name -like "*-win.zip" } | Select-Object -First 1
+            if ($winAsset) {
+              $freeZip = "$env:RUNNER_TEMP\freellmapi-win.zip"
+              $freeDir = "$rdpLocal\FreeLLMAPI-App"
+              Invoke-WebRequest -Uri $winAsset.browser_download_url -OutFile $freeZip
+              New-Item -ItemType Directory -Force -Path $freeDir | Out-Null
+              Expand-Archive -Path $freeZip -DestinationPath $freeDir -Force
+              Remove-Item $freeZip -Force -ErrorAction SilentlyContinue
+
+              $freeExe = Get-ChildItem -Path $freeDir -Filter "FreeLLMAPI.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($freeExe) {
+                $sc2 = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
+                $sc2.TargetPath = $freeExe.FullName
+                $sc2.WorkingDirectory = $freeExe.DirectoryName
+                $sc2.Save()
+                Write-Host "FreeLLMAPI ($($release.tag_name)) installed and shortcut created."
+              }
+            }
+          } catch {
+            Write-Warning "Failed to pre-install FreeLLMAPI: $_"
+          }
+
+      - name: Restore Previous Session Backup & Apps
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -92,32 +150,24 @@ jobs:
           if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 0)) {
             Expand-Archive -Path $zipPath -DestinationPath "$restoreDir\extracted" -Force
 
-            $targetProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
-            foreach ($profile in $targetProfiles) {
-              if (Test-Path "$restoreDir\extracted\FreeLLMAPI-Roaming") {
-                New-Item -ItemType Directory -Force -Path "$profile\AppData\Roaming\FreeLLMAPI" | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI-Roaming\*" -Destination "$profile\AppData\Roaming\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
-              }
-              if (Test-Path "$restoreDir\extracted\FreeLLMAPI-Local") {
-                New-Item -ItemType Directory -Force -Path "$profile\AppData\Local\FreeLLMAPI" | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI-Local\*" -Destination "$profile\AppData\Local\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
-              }
-              if (Test-Path "$restoreDir\extracted\claude") {
-                New-Item -ItemType Directory -Force -Path "$profile\.claude" | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\claude\*" -Destination "$profile\.claude" -Recurse -Force -ErrorAction SilentlyContinue
-              }
-              if (Test-Path "$restoreDir\extracted\.claude.json") {
-                New-Item -ItemType Directory -Force -Path $profile | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\.claude.json" -Destination "$profile\.claude.json" -Force -ErrorAction SilentlyContinue
-              }
+            if (Test-Path "$restoreDir\extracted\UserProfile") {
+              $targetProfile = "C:\Users\$env:RDP_USERNAME"
+              New-Item -ItemType Directory -Force -Path $targetProfile | Out-Null
+              robocopy "$restoreDir\extracted\UserProfile" "$targetProfile" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+              Write-Host "Restored user profile data to $targetProfile."
             }
-            Write-Host "Restored session data from $($latest.name)."
-          }
 
-      - name: Install Tailscale
-        shell: pwsh
-        run: |
-          winget install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements --silent
+            if (Test-Path "$restoreDir\extracted\CustomRootFolders") {
+              robocopy "$restoreDir\extracted\CustomRootFolders" "C:\" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+              Write-Host "Restored custom C:\ root folders."
+            }
+
+            $wingetFile = "$restoreDir\extracted\winget-apps.json"
+            if (Test-Path $wingetFile) {
+              Write-Host "Restoring winget-installed apps..."
+              winget import -i $wingetFile --ignore-unavailable --ignore-versions --accept-package-agreements --accept-source-agreements
+            }
+          }
 
       - name: Establish Tailscale Connection
         shell: pwsh
@@ -174,38 +224,7 @@ jobs:
             Start-Sleep -Seconds 300
           }
 
-      - name: Backup Session Logs & Config
+      - name: Backup Session Logs, Apps & Config
         if: always()
         shell: pwsh
         run: |
-          $backupDir = "$env:RUNNER_TEMP\rdp-session-backup"
-          New-Item -ItemType Directory -Force -Path "$backupDir\FreeLLMAPI-Roaming" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$backupDir\FreeLLMAPI-Local" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$backupDir\claude" | Out-Null
-
-          $userProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
-          foreach ($profile in $userProfiles) {
-            if (Test-Path "$profile\AppData\Roaming\FreeLLMAPI") {
-              Copy-Item -Path "$profile\AppData\Roaming\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI-Roaming" -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path "$profile\AppData\Local\FreeLLMAPI") {
-              Copy-Item -Path "$profile\AppData\Local\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI-Local" -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path "$profile\.claude") {
-              Copy-Item -Path "$profile\.claude\*" -Destination "$backupDir\claude" -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path "$profile\.claude.json") {
-              Copy-Item -Path "$profile\.claude.json" -Destination "$backupDir\.claude.json" -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          "Backup completed at $(Get-Date) for run $env:GITHUB_RUN_NUMBER" | Out-File "$backupDir\backup-info.txt"
-          Get-ChildItem -Path $backupDir -Recurse
-
-      - name: Upload Backup Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rdp-backup-${{ github.run_number }}
-          path: ${{ runner.temp }}\rdp-session-backup
-          retention-days: 14
