@@ -65,7 +65,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $restoreDir = "$env:TEMP\rdp-session-restore"
+          $restoreDir = "$env:RUNNER_TEMP\rdp-session-restore"
           New-Item -ItemType Directory -Force -Path $restoreDir | Out-Null
 
           $artifactJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=30" 2>$null
@@ -94,9 +94,13 @@ jobs:
 
             $targetProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
             foreach ($profile in $targetProfiles) {
-              if (Test-Path "$restoreDir\extracted\FreeLLMAPI") {
+              if (Test-Path "$restoreDir\extracted\FreeLLMAPI-Roaming") {
                 New-Item -ItemType Directory -Force -Path "$profile\AppData\Roaming\FreeLLMAPI" | Out-Null
-                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI\*" -Destination "$profile\AppData\Roaming\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
+                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI-Roaming\*" -Destination "$profile\AppData\Roaming\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
+              }
+              if (Test-Path "$restoreDir\extracted\FreeLLMAPI-Local") {
+                New-Item -ItemType Directory -Force -Path "$profile\AppData\Local\FreeLLMAPI" | Out-Null
+                Copy-Item -Path "$restoreDir\extracted\FreeLLMAPI-Local\*" -Destination "$profile\AppData\Local\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
               }
               if (Test-Path "$restoreDir\extracted\claude") {
                 New-Item -ItemType Directory -Force -Path "$profile\.claude" | Out-Null
@@ -174,14 +178,18 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $backupDir = "$env:TEMP\rdp-session-backup"
-          New-Item -ItemType Directory -Force -Path "$backupDir\FreeLLMAPI" | Out-Null
+          $backupDir = "$env:RUNNER_TEMP\rdp-session-backup"
+          New-Item -ItemType Directory -Force -Path "$backupDir\FreeLLMAPI-Roaming" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$backupDir\FreeLLMAPI-Local" | Out-Null
           New-Item -ItemType Directory -Force -Path "$backupDir\claude" | Out-Null
 
           $userProfiles = @("C:\Users\$env:RDP_USERNAME", $env:USERPROFILE) | Select-Object -Unique
           foreach ($profile in $userProfiles) {
             if (Test-Path "$profile\AppData\Roaming\FreeLLMAPI") {
-              Copy-Item -Path "$profile\AppData\Roaming\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI" -Recurse -Force -ErrorAction SilentlyContinue
+              Copy-Item -Path "$profile\AppData\Roaming\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI-Roaming" -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path "$profile\AppData\Local\FreeLLMAPI") {
+              Copy-Item -Path "$profile\AppData\Local\FreeLLMAPI\*" -Destination "$backupDir\FreeLLMAPI-Local" -Recurse -Force -ErrorAction SilentlyContinue
             }
             if (Test-Path "$profile\.claude") {
               Copy-Item -Path "$profile\.claude\*" -Destination "$backupDir\claude" -Recurse -Force -ErrorAction SilentlyContinue
@@ -192,6 +200,7 @@ jobs:
           }
 
           "Backup completed at $(Get-Date) for run $env:GITHUB_RUN_NUMBER" | Out-File "$backupDir\backup-info.txt"
+          Get-ChildItem -Path $backupDir -Recurse
 
       - name: Upload Backup Artifact
         if: always()
