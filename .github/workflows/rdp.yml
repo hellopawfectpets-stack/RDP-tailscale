@@ -60,7 +60,7 @@ jobs:
           echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
           echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
 
-      - name: Pre-Install Tailscale, Claude Desktop & FreeLLMAPI
+      - name: Pre-Install Tailscale, Claude & FreeLLMAPI
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,52 +72,49 @@ jobs:
           New-Item -ItemType Directory -Force -Path $rdpLocal, $rdpDesktop | Out-Null
           $ws = New-Object -ComObject WScript.Shell
 
-          # 1. Install Tailscale & Claude Desktop via winget
+          # 1. Install Tailscale & Claude Code CLI
           winget install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements --silent
+          winget install --id Anthropic.ClaudeCode -e --source winget --accept-package-agreements --accept-source-agreements --silent
+
+          # 2. Install Claude Desktop & copy to RDP user profile
           winget install --id Anthropic.Claude -e --source winget --accept-package-agreements --accept-source-agreements --silent
+          $claudeExe = Get-ChildItem -Path "C:\Users", "C:\Program Files", "C:\Program Files (x86)" -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch "\\\.local\\bin\\" } |
+            Select-Object -First 1
 
-          $claudeSource = @(
-            "$env:LOCALAPPDATA\AnthropicClaude",
-            "$env:LOCALAPPDATA\Programs\Claude",
-            "$env:ProgramFiles\Claude"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-          if ($claudeSource) {
+          if ($claudeExe) {
             $destClaude = "$rdpLocal\AnthropicClaude"
-            robocopy "$claudeSource" "$destClaude" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-            $claudeExe = Get-ChildItem -Path $destClaude -Filter "claude.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($claudeExe) {
-              $sc = $ws.CreateShortcut("$rdpDesktop\Claude.lnk")
-              $sc.TargetPath = $claudeExe.FullName
-              $sc.WorkingDirectory = $claudeExe.DirectoryName
-              $sc.Save()
-              Write-Host "Claude Desktop shortcut created."
-            }
+            robocopy "$($claudeExe.DirectoryName)" "$destClaude" /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            $sc = $ws.CreateShortcut("$rdpDesktop\Claude.lnk")
+            $sc.TargetPath = "$destClaude\claude.exe"
+            $sc.WorkingDirectory = $destClaude
+            $sc.Save()
+            Write-Host "Claude Desktop installed and shortcut created."
+          } else {
+            Write-Warning "Claude Desktop executable not found after winget install."
           }
 
-          # 2. Download & install latest FreeLLMAPI Windows build via GitHub CLI
-          try {
-            $freeTemp = "$env:RUNNER_TEMP\freellmapi-dl"
-            New-Item -ItemType Directory -Force -Path $freeTemp | Out-Null
-            gh release download --repo tashfeenahmed/freellmapi --pattern "*win*.zip" --dir $freeTemp 2>$null
-            $freeZip = Get-ChildItem -Path $freeTemp -Filter "*.zip" | Select-Object -First 1
-            if ($freeZip) {
-              $freeDir = "$rdpLocal\FreeLLMAPI-App"
-              New-Item -ItemType Directory -Force -Path $freeDir | Out-Null
-              Expand-Archive -Path $freeZip.FullName -DestinationPath $freeDir -Force
-              $freeExe = Get-ChildItem -Path $freeDir -Filter "*FreeLLMAPI*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($freeExe) {
-                $sc2 = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
-                $sc2.TargetPath = $freeExe.FullName
-                $sc2.WorkingDirectory = $freeExe.DirectoryName
-                $sc2.Save()
-                Write-Host "FreeLLMAPI installed and shortcut created."
-              }
+          # 3. Download & silently install latest FreeLLMAPI-Setup-*.exe from tashfeenahmed/freellmapi
+          $freeTemp = "$env:RUNNER_TEMP\freellmapi-dl"
+          New-Item -ItemType Directory -Force -Path $freeTemp | Out-Null
+          gh release download --repo tashfeenahmed/freellmapi --pattern "FreeLLMAPI-Setup-*.exe" --dir $freeTemp
+
+          $setupExe = Get-ChildItem -Path $freeTemp -Filter "FreeLLMAPI-Setup-*.exe" | Select-Object -First 1
+          if ($setupExe) {
+            $freeInstallDir = "$rdpLocal\Programs\FreeLLMAPI"
+            Start-Process -FilePath $setupExe.FullName -ArgumentList "/S", "/D=$freeInstallDir" -Wait
+            $freeExe = Get-ChildItem -Path $freeInstallDir, "$env:LOCALAPPDATA\Programs\FreeLLMAPI", "C:\Program Files" -Filter "FreeLLMAPI.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($freeExe) {
+              $sc2 = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
+              $sc2.TargetPath = $freeExe.FullName
+              $sc2.WorkingDirectory = $freeExe.DirectoryName
+              $sc2.Save()
+              Write-Host "FreeLLMAPI installed ($($setupExe.Name)) and shortcut created at $rdpDesktop\FreeLLMAPI.lnk"
             } else {
-              Write-Warning "No Windows zip asset found in tashfeenahmed/freellmapi releases."
+              Write-Warning "FreeLLMAPI installer finished, but FreeLLMAPI.exe was not located."
             }
-          } catch {
-            Write-Warning "Failed to pre-install FreeLLMAPI: $_"
+          } else {
+            Write-Warning "Failed to download FreeLLMAPI-Setup-*.exe from tashfeenahmed/freellmapi."
           }
 
       - name: Restore Previous Session Backup & Apps
@@ -222,11 +219,3 @@ jobs:
           Write-Host "==================`n"
 
           while ($true) {
-            Write-Host "[$(Get-Date)] RDP Active"
-            Start-Sleep -Seconds 300
-          }
-
-      - name: Backup Session Logs, Apps & Config
-        if: always()
-        shell: pwsh
-        run: |
