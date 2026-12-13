@@ -62,6 +62,8 @@ jobs:
 
       - name: Pre-Install Tailscale, Claude Desktop & FreeLLMAPI
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $rdpUser = $env:RDP_USERNAME
           $rdpProfile = "C:\Users\$rdpUser"
@@ -93,26 +95,26 @@ jobs:
             }
           }
 
-          # 2. Download & install latest FreeLLMAPI portable Windows build from tashfeenahmed/freellmapi
+          # 2. Download & install latest FreeLLMAPI Windows build via GitHub CLI
           try {
-            $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHub-Actions-RDP" }
-            $winAsset = $release.assets | Where-Object { $_.name -like "*-win.zip" } | Select-Object -First 1
-            if ($winAsset) {
-              $freeZip = "$env:RUNNER_TEMP\freellmapi-win.zip"
+            $freeTemp = "$env:RUNNER_TEMP\freellmapi-dl"
+            New-Item -ItemType Directory -Force -Path $freeTemp | Out-Null
+            gh release download --repo tashfeenahmed/freellmapi --pattern "*win*.zip" --dir $freeTemp 2>$null
+            $freeZip = Get-ChildItem -Path $freeTemp -Filter "*.zip" | Select-Object -First 1
+            if ($freeZip) {
               $freeDir = "$rdpLocal\FreeLLMAPI-App"
-              Invoke-WebRequest -Uri $winAsset.browser_download_url -OutFile $freeZip
               New-Item -ItemType Directory -Force -Path $freeDir | Out-Null
-              Expand-Archive -Path $freeZip -DestinationPath $freeDir -Force
-              Remove-Item $freeZip -Force -ErrorAction SilentlyContinue
-
-              $freeExe = Get-ChildItem -Path $freeDir -Filter "FreeLLMAPI.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              Expand-Archive -Path $freeZip.FullName -DestinationPath $freeDir -Force
+              $freeExe = Get-ChildItem -Path $freeDir -Filter "*FreeLLMAPI*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($freeExe) {
                 $sc2 = $ws.CreateShortcut("$rdpDesktop\FreeLLMAPI.lnk")
                 $sc2.TargetPath = $freeExe.FullName
                 $sc2.WorkingDirectory = $freeExe.DirectoryName
                 $sc2.Save()
-                Write-Host "FreeLLMAPI ($($release.tag_name)) installed and shortcut created."
+                Write-Host "FreeLLMAPI installed and shortcut created."
               }
+            } else {
+              Write-Warning "No Windows zip asset found in tashfeenahmed/freellmapi releases."
             }
           } catch {
             Write-Warning "Failed to pre-install FreeLLMAPI: $_"
